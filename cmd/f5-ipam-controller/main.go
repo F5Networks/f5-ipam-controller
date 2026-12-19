@@ -8,7 +8,7 @@ import (
 	"strings"
 	"syscall"
 
-	"golang.org/x/crypto/ssh/terminal"
+	"golang.org/x/term"
 
 	"github.com/F5Networks/f5-ipam-controller/pkg/controller"
 	"github.com/F5Networks/f5-ipam-controller/pkg/manager"
@@ -65,8 +65,8 @@ func init() {
 	var err error
 	var width int
 	fd := int(os.Stdout.Fd())
-	if terminal.IsTerminal(fd) {
-		width, _, err = terminal.GetSize(fd)
+	if term.IsTerminal(fd) {
+		width, _, err = term.GetSize(fd)
 		if nil != err {
 			width = 0
 		}
