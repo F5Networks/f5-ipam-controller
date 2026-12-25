@@ -85,10 +85,15 @@ func fileExists(name string) bool {
 }
 
 func NewStore() StoreProvider {
-	if !fileExists(dbFileName) {
+	return NewStoreWithPath(dbFileName)
+}
+
+// NewStoreWithPath initializes the SQLite backed store at dbFile.
+func NewStoreWithPath(dbFile string) StoreProvider {
+	if !fileExists(dbFile) {
 		return nil
 	}
-	dsn := "file:" + dbFileName + "?cache=shared&mode=rw"
+	dsn := "file:" + dbFile + "?cache=shared&mode=rw"
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		log.Errorf("[STORE] Unable to Initialise DB, %v", err)
@@ -125,7 +130,7 @@ func (store *DBStore) CreateTables() bool {
 	// Create `label_map` table
 	err := store.executeStatement(
 		`CREATE TABLE IF NOT EXISTS label_map (
-		"ipam_label" TEXT PRIMARY_KEY,
+		"ipam_label" TEXT PRIMARY KEY,
 		"range" TEXT
 	  );`,
 	)
@@ -336,51 +341,74 @@ func (store *DBStore) DeleteARecord(hostname, ipAddr string) bool {
 }
 
 func (store *DBStore) GetLabelMap() map[string]string {
-	row, err := store.db.Query("SELECT * FROM label_map")
-	if err != nil {
-		log.Debugf("%v ", err)
-	}
 	rangeMap := make(map[string]string)
-	defer row.Close()
-	for row.Next() {
+	rows, err := store.db.Query("SELECT ipam_label, range FROM label_map")
+	if err != nil {
+		log.Errorf("[STORE] Unable to fetch labels from Table 'label_map': %v", err)
+	} else {
+		for rows.Next() {
+			var ipamLabel string
+			var ipamRange string
+			if err := rows.Scan(&ipamLabel, &ipamRange); err != nil {
+				log.Errorf("[STORE] Unable to scan row from Table 'label_map': %v", err)
+				continue
+			}
+			rangeMap[ipamLabel] = ipamRange
+		}
+		rows.Close()
+	}
+
+	// Labels added by versions whose AddLabel never persisted them only exist in
+	// ipaddress_range. Report them with an empty range so Init reconciles them
+	// against the configured ip-range instead of leaving their rows orphaned.
+	rows, err = store.db.Query("SELECT DISTINCT ipam_label FROM ipaddress_range")
+	if err != nil {
+		log.Errorf("[STORE] Unable to fetch labels from Table 'ipaddress_range': %v", err)
+		return rangeMap
+	}
+	defer rows.Close()
+	for rows.Next() {
 		var ipamLabel string
-		var ipamRange string
-		row.Scan(&ipamLabel, &ipamRange)
-		rangeMap[ipamLabel] = ipamRange
+		if err := rows.Scan(&ipamLabel); err != nil {
+			log.Errorf("[STORE] Unable to scan row from Table 'ipaddress_range': %v", err)
+			continue
+		}
+		if _, ok := rangeMap[ipamLabel]; !ok {
+			rangeMap[ipamLabel] = ""
+		}
 	}
 
 	return rangeMap
 }
 
 func (store *DBStore) AddLabel(label, ipRange string) bool {
-	queryString := fmt.Sprintf(
-		"SELECT range FROM label_map where ipam_label=\"%s\"",
-		label,
-	)
 	var existingRange string
-	err := store.db.QueryRow(queryString).Scan(&existingRange)
-	if err != nil && err != sql.ErrNoRows {
-		log.Errorf("[STORE] Unable to fetch label %s with error %v", label, err)
-		return false
-	}
-	if existingRange != ipRange {
-		err := store.executeStatement(
-			`UPDATE label_map set range=? where ipam_label=?`,
-			ipRange,
-			label,
-		)
-		if err != nil {
-			log.Errorf("[STORE] Unable to Update ip range for label %s in Table 'label_map': %v", label, err)
-			return false
-		}
-	} else {
-		err := store.executeStatement(
+	err := store.db.QueryRow(
+		`SELECT range FROM label_map WHERE ipam_label=?`,
+		label,
+	).Scan(&existingRange)
+	switch {
+	case err == sql.ErrNoRows:
+		err = store.executeStatement(
 			`INSERT INTO label_map(ipam_label, range) VALUES (?, ?)`,
 			label,
 			ipRange,
 		)
 		if err != nil {
 			log.Errorf("[STORE] Unable to Insert row in Table 'label_map': %v", err)
+			return false
+		}
+	case err != nil:
+		log.Errorf("[STORE] Unable to fetch label %s with error %v", label, err)
+		return false
+	case existingRange != ipRange:
+		err = store.executeStatement(
+			`UPDATE label_map SET range=? WHERE ipam_label=?`,
+			ipRange,
+			label,
+		)
+		if err != nil {
+			log.Errorf("[STORE] Unable to Update ip range for label %s in Table 'label_map': %v", label, err)
 			return false
 		}
 	}
